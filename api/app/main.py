@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from app import db, signing
+from app import callbacks, db, signing
 
 Status = Literal["new", "in_progress", "done", "rejected"]
 RequestType = Literal["access", "equipment", "software"]
@@ -24,6 +24,10 @@ class NewRequest(BaseModel):
     priority: Literal["low", "normal", "high"]
     submitted_at: datetime
     due_at: datetime
+
+
+class StatusChange(BaseModel):
+    status: Status
 
 
 def get_db() -> Iterator[sqlite3.Connection]:
@@ -84,3 +88,14 @@ def list_requests(
     where = " WHERE " + " AND ".join(f"{column} = ?" for column in filters) if filters else ""
     rows = conn.execute(f"SELECT * FROM requests{where} ORDER BY id DESC LIMIT ?", (*filters.values(), limit))
     return [dict(row) for row in rows]
+
+
+@app.patch("/requests/{id}", dependencies=[Depends(require_admin)])
+def update_status(id: int, change: StatusChange, conn: sqlite3.Connection = Depends(get_db)) -> dict:
+    with conn:
+        updated = conn.execute("UPDATE requests SET status = ?, updated_at = ? WHERE id = ?", (change.status, db.now_iso(), id))
+        if updated.rowcount == 0:
+            raise HTTPException(404, "request not found")
+        row = conn.execute("SELECT * FROM requests WHERE id = ?", (id,)).fetchone()
+        outbox_id = callbacks.queue(conn, row)
+    return {**dict(row), "callback_delivered": callbacks.deliver(conn, outbox_id)}
